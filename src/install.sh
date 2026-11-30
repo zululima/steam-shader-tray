@@ -14,9 +14,9 @@ install -Dm644 -t "$data/icons" "$here"/icons/*.svg
 if [ ! -e "$config/pause-during" ]; then
   mkdir -p "$config"
   cat > "$config/pause-during" <<'LIST'
-# Steam app IDs of the games during which steam-shader-tray pauses Steam's
-# shader processing, one per line. Text after an ID is ignored.
-730 Counter-Strike 2
+# Steam app IDs of the games during which steam-shader-tray pauses shader
+# processing, one per line, such as 730 for Counter-Strike 2. Text after an
+# ID is ignored.
 LIST
 fi
 mkdir -p "$autostart"

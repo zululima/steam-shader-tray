@@ -4,8 +4,11 @@
 import json
 import os
 import re
+import shutil
 import signal
+import subprocess
 import sys
+import time
 
 import gi
 
@@ -47,6 +50,11 @@ PROGRESS = re.compile(r"Still replaying (\d+) \((\d+)%, (\d+)/(\d+)\)")
 NEW_DATA = re.compile(r"Committed bucket \d+ \(AppID (\d+)\) from (\d+) to (\d+)\.")
 STARTED = re.compile(r"Starting replay of FOZ databases for AppID (\d+)")
 COMPLETED = re.compile(r"\[ App ID (\d+) \] fossilize_replay completed")
+JOB_STARTED = re.compile(r"Starting processing job for app (\d+)!")
+JOB_ENDED = re.compile(r"Destroyed compile job (\d+)\.")
+# Steam's own channels to a pass, which a pass the tray starts goes without.
+STEAM_FDS = {"--shmem-fd", "--control-fd"}
+MARK = "STEAM_SHADER_TRAY_PASS"
 
 
 class Tray:
@@ -63,7 +71,14 @@ class Tray:
         self.ready = False
         self.saved = self.load_state()
         self.apps = self.saved.get("apps", {})
+        self.passes = self.saved.get("passes", {})
         self.last = self.saved.get("last", "")
+        self.jobs = set()
+        self.captured = set()
+        self.own = None
+        self.own_app = None
+        self.stopping = False
+        self.tried = {}
         self.log = None
         self.pending = ""
         self.stopped = stopped_pids(scan_processes()[0])
@@ -85,10 +100,13 @@ class Tray:
             return {}
 
     def save_state(self):
-        data = {"last": self.last, "apps": self.apps}
+        data = {"last": self.last, "apps": self.apps, "passes": self.passes}
         if data != self.saved:
             os.makedirs(os.path.dirname(STATE), exist_ok=True)
-            with open(STATE + ".tmp", "w") as f:
+            # Steam's environment is in the passes, so the file is the user's alone.
+            fd = os.open(STATE + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            os.fchmod(fd, 0o600)
+            with open(fd, "w") as f:
                 json.dump(data, f, indent=1)
             os.replace(STATE + ".tmp", STATE)
             self.saved = json.loads(json.dumps(data))
@@ -135,6 +153,14 @@ class Tray:
         # A pass Steam stops, as when a game starts or Play is pressed, ends
         # in a kill and not a completion, so an app stays unfinished from new
         # shader data or a started pass until a pass completes.
+        m = JOB_STARTED.search(message)
+        if m:
+            self.jobs.add(m.group(1))
+            return
+        m = JOB_ENDED.search(message)
+        if m:
+            self.jobs.discard(m.group(1))
+            return
         m = PROGRESS.search(message)
         if m:
             app = self.apps.setdefault(m.group(1), {"state": "unfinished"})
@@ -144,6 +170,7 @@ class Tray:
         m = NEW_DATA.search(message)
         if m and m.group(2) != m.group(3):
             self.apps[m.group(1)] = {"state": "unfinished", "at": when}
+            self.tried.pop(m.group(1), None)
             return
         m = STARTED.search(message)
         if m:
@@ -175,12 +202,124 @@ class Tray:
                     break
         return self.names[appid]
 
-    def describe(self, appid):
+    def describe(self, appid, figures=True):
         progress = self.apps.get(appid, {}).get("progress")
         name = self.app_name(appid) or f"App {appid}"
-        if not progress:
+        if self.tried.get(appid) == 0:
+            return f"{name}: processed during the game, Steam checks it when the game exits"
+        if not progress or not figures:
             return name
         return f"{name}: {progress[0]}%, {progress[1]}/{progress[2]}"
+
+    def capture(self, replays):
+        """Records how Steam runs each game's pass, and returns Steam's passes."""
+        steam = {}
+        for pid, appid in replays.items():
+            env = read_environ(pid)
+            if env is None:
+                continue
+            if MARK in env:
+                if self.own is None or process_group(pid) != self.own.pid:
+                    signal_group(process_group(pid), signal.SIGCONT, signal.SIGTERM)
+                continue
+            steam[pid] = appid
+            if appid and pid not in self.captured:
+                self.captured.add(pid)
+                try:
+                    with open(f"/proc/{pid}/cmdline", "rb") as f:
+                        args = [os.fsdecode(arg) for arg in f.read().split(b"\0")[:-1]]
+                    cwd = os.readlink(f"/proc/{pid}/cwd")
+                except OSError:
+                    continue
+                self.passes[appid] = {
+                    "argv": without_steam_fds(args), "env": env, "cwd": cwd, "at": self.last,
+                }
+        self.captured &= set(replays)
+        return steam
+
+    def carry_on(self, steam, games, pausers):
+        """Runs a pass while a game runs, since Steam holds its own passes then."""
+        if self.own and self.own.poll() is not None:
+            if not self.stopping:
+                self.tried[self.own_app] = self.own.returncode
+            self.own = self.own_app = None
+            self.stopping = False
+        if not games:
+            self.tried.clear()
+        busy = bool(steam) or bool(pausers) or self.steam_job_open()
+        if self.own:
+            if not self.stopping and (busy or not self.may_run(self.own_app, games)):
+                self.stop_own()
+            return
+        if busy:
+            return
+        for appid in sorted(self.apps, key=lambda a: self.apps[a].get("at", ""), reverse=True):
+            spec = self.may_run(appid, games) and self.pass_for(appid)
+            if spec:
+                self.start_own(appid, spec)
+                return
+
+    def may_run(self, appid, games):
+        return (
+            bool(games)
+            and self.apps.get(appid, {}).get("state") == "unfinished"
+            and appid not in games
+            and appid not in self.tried
+        )
+
+    def steam_job_open(self):
+        # Between a stopped pass and the end of its job, Steam merges the
+        # pass's files and deletes them, so a new pass would lose its work.
+        if not self.jobs:
+            return False
+        try:
+            logged = time.mktime(time.strptime(self.last, "%Y-%m-%d %H:%M:%S"))
+        except ValueError:
+            return False
+        return time.time() - logged < 60
+
+    def pass_for(self, appid):
+        spec = self.passes.get(appid)
+        if spec is None and self.passes:
+            # A game Steam has not processed since the tray started recording:
+            # the latest pass of another game, with this game's folder in it.
+            other, latest = max(self.passes.items(), key=lambda item: item[1]["at"])
+            folder = re.compile(rf"/shadercache/{other}(?=/|$)")
+            new = f"/shadercache/{appid}"
+            spec = {
+                "argv": [folder.sub(new, arg) for arg in latest["argv"]],
+                "env": {key: folder.sub(new, value) for key, value in latest["env"].items()},
+                "cwd": latest["cwd"],
+            }
+        if spec is None:
+            return None
+        databases = []
+        for arg in spec["argv"][1:]:
+            if arg.startswith("-"):
+                break
+            databases.append(arg)
+        if databases and all(map(os.path.exists, [spec["argv"][0], *databases])):
+            return spec
+        return None
+
+    def start_own(self, appid, spec):
+        chrt = shutil.which("chrt")
+        idle = [chrt, "--idle", "0"] if chrt else []
+        try:
+            self.own = subprocess.Popen(
+                idle + spec["argv"], cwd=spec["cwd"], env={**spec["env"], MARK: "1"},
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, start_new_session=True,
+            )
+        except OSError:
+            self.tried[appid] = None
+            return
+        self.own_app = appid
+
+    def stop_own(self):
+        if self.own and self.own.poll() is None:
+            self.stopping = True
+            signal_group(self.own.pid, signal.SIGCONT, signal.SIGTERM)
 
     def hold(self, replays, pausing):
         if pausing:
@@ -194,13 +333,22 @@ class Tray:
 
     def release(self):
         self.hold(scan_processes()[0], False)
+        self.stop_own()
+
+    def tick(self):
+        try:
+            self.refresh()
+        finally:
+            GLib.timeout_add_seconds(1 if self.own else 5, self.tick)
+        return False
 
     def refresh(self):
         self.read_new_lines()
-        self.save_state()
         replays, games = scan_processes()
         pausers = sorted(games & read_pause_list())
         self.hold(replays, bool(pausers))
+        self.carry_on(self.capture(replays), games, pausers)
+        self.save_state()
         running = {appid for appid in replays.values() if appid}
         left = sorted(
             appid
@@ -210,7 +358,7 @@ class Tray:
             and self.app_name(appid)
         )
         if running:
-            lines = [self.describe(appid) for appid in sorted(running)]
+            lines = [self.describe(appid, appid != self.own_app) for appid in sorted(running)]
             if left:
                 lines.append("Also not finished: " + ", ".join(map(self.app_name, left)))
             if pausers:
@@ -220,6 +368,16 @@ class Tray:
                     "icon": "paused",
                     "title": "Shader processing paused",
                     "text": "\n".join(lines) + f"\nPaused while {names} runs.",
+                }
+            elif self.own_app in running:
+                names = ", ".join(filter(None, map(self.app_name, sorted(games)))) or "a game"
+                view = {
+                    "status": "Active",
+                    "icon": "busy",
+                    "title": f"Processing shaders while {names} runs",
+                    "text": "\n".join(lines)
+                    + "\nSteam holds its own processing during games, so the tray runs it."
+                    + " Wait before pressing Play.",
                 }
             else:
                 view = {
@@ -391,6 +549,42 @@ def stopped_pids(pids):
     return stopped
 
 
+def read_environ(pid):
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as f:
+            pairs = f.read().split(b"\0")[:-1]
+    except OSError:
+        return None
+    return dict(os.fsdecode(pair).partition("=")[::2] for pair in pairs)
+
+
+def without_steam_fds(args):
+    kept, skip = [], False
+    for arg in args:
+        if skip:
+            skip = False
+        elif arg in STEAM_FDS:
+            skip = True
+        else:
+            kept.append(arg)
+    return kept
+
+
+def process_group(pid):
+    try:
+        return os.getpgid(pid)
+    except OSError:
+        return None
+
+
+def signal_group(group, *signals):
+    for sig in signals:
+        try:
+            os.killpg(group, sig)
+        except (OSError, TypeError):
+            pass
+
+
 def read_pause_list():
     try:
         with open(PAUSE_LIST) as f:
@@ -419,12 +613,11 @@ def main():
     conn.signal_subscribe(NOTIFICATIONS, NOTIFICATIONS, "ActionInvoked",
                           "/org/freedesktop/Notifications", None,
                           Gio.DBusSignalFlags.NONE, tray.clicked)
-    tray.refresh()
+    tray.tick()
     Gio.bus_watch_name_on_connection(
         conn, "org.kde.StatusNotifierWatcher", Gio.BusNameWatcherFlags.NONE,
         lambda *_: tray.register(), None,
     )
-    GLib.timeout_add_seconds(5, tray.refresh)
     loop = GLib.MainLoop()
 
     def quit():
