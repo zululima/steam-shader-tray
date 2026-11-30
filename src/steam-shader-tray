@@ -54,6 +54,12 @@ JOB_STARTED = re.compile(r"Starting processing job for app (\d+)!")
 JOB_ENDED = re.compile(r"Destroyed compile job (\d+)\.")
 # Steam's own channels to a pass, which a pass the tray starts goes without.
 STEAM_FDS = {"--shmem-fd", "--control-fd"}
+# Steam runs its passes in its runtime container, whose library and driver
+# paths do not exist outside it, so a pass the tray starts takes only these.
+CACHE_SETTING = re.compile(
+    r"(MESA_|__GL_|AMD_VK_|RADV_|DXVK_|VKD3D_|FOSSILIZE_|STEAM_FOSSILIZE_|STEAM_COMPAT_"
+    r"|ENABLE_VK_LAYER_)"
+)
 MARK = "STEAM_SHADER_TRAY_PASS"
 
 
@@ -231,8 +237,11 @@ class Tray:
                     cwd = os.readlink(f"/proc/{pid}/cwd")
                 except OSError:
                     continue
+                if not args:
+                    continue
                 self.passes[appid] = {
-                    "argv": without_steam_fds(args), "env": env, "cwd": cwd, "at": self.last,
+                    "argv": without_steam_fds(args), "env": cache_settings(env), "cwd": cwd,
+                    "at": self.last,
                 }
         self.captured &= set(replays)
         return steam
@@ -305,9 +314,13 @@ class Tray:
     def start_own(self, appid, spec):
         chrt = shutil.which("chrt")
         idle = [chrt, "--idle", "0"] if chrt else []
+        env = {**os.environ, **cache_settings(spec["env"]), MARK: "1"}
         try:
+            # NVIDIA's driver writes no cache into a folder that does not exist.
+            if "__GL_SHADER_DISK_CACHE_PATH" in env:
+                os.makedirs(env["__GL_SHADER_DISK_CACHE_PATH"], exist_ok=True)
             self.own = subprocess.Popen(
-                idle + spec["argv"], cwd=spec["cwd"], env={**spec["env"], MARK: "1"},
+                idle + spec["argv"], cwd=spec["cwd"], env=env,
                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL, start_new_session=True,
             )
@@ -568,6 +581,10 @@ def without_steam_fds(args):
         else:
             kept.append(arg)
     return kept
+
+
+def cache_settings(env):
+    return {key: value for key, value in env.items() if CACHE_SETTING.match(key)}
 
 
 def process_group(pid):

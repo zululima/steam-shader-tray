@@ -58,11 +58,13 @@ no other until the game exits. While a game runs, the tray runs the pass of the
 game whose shader work is the newest, once Steam has merged what its stopped
 pass wrote:
 
-- It runs `fossilize_replay` with the command line and environment Steam last
-  used for that game, without Steam's progress and control channels, so the
-  work lands in the same caches. For a game Steam has not processed since the
-  tray started recording, it takes the latest pass of another game, with that
-  game's shader folder swapped in.
+- It runs `fossilize_replay` with the command line and shader cache settings
+  Steam last used for that game, without Steam's progress and control
+  channels, so the work lands in the same caches. Steam runs its passes in its
+  runtime container, whose library and driver paths do not exist outside it,
+  so the rest of the environment is the tray's own. For a game Steam has not
+  processed since the tray started recording, it takes the latest pass of
+  another game, with that game's shader folder swapped in.
 - The pass runs at idle priority (`chrt --idle`), so it takes only processor
   time the game leaves free. It still shares the processor's cores and caches
   with the game, which can cost frames in a game that needs every one; the
@@ -74,8 +76,7 @@ pass wrote:
   unfinished, and so does the tray.
 
 The commands are kept in `~/.local/state/steam-shader-tray/state.json`, so the
-tray can process a game during the first game after a restart too. The file
-holds Steam's environment, so only you can read it.
+tray can process a game during the first game after a restart too.
 
 ## Pause list
 
