@@ -123,4 +123,4 @@ update can change.
 
 The code is licensed under the GNU Affero General Public License, version 3
 or later, in [LICENSE](LICENSE). The README, the icons and the picture are
-licensed under CC BY-SA 4.0, in [src/LICENSE-PROSE](src/LICENSE-PROSE).
+licensed under CC BY-SA 4.0, in [LICENSE-PROSE](LICENSE-PROSE).
