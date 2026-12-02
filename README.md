@@ -35,21 +35,8 @@ the notification opens Steam's library.
 
 Tested on KDE Plasma 6.8 on CachyOS.
 
-## Install
-
-The script installs the tray for your user, adds it to the programs that start
-at login and starts it.
-
-The version of 2026-11-25 also added `bShaderAlwaysProcessWhenRunningGame 1`
-to Steam's `steam_dev.cfg`. With it, Steam's desktop window showed "Something
-went wrong while displaying this content" each time a non-Steam game started.
-The install and uninstall scripts now take the line out and say so; restart
-Steam after that.
-
-```bash
-git clone https://github.com/zululima/steam-shader-tray.git && \
-  steam-shader-tray/src/install.sh
-```
+[src/installing.md](src/installing.md) says what the tray puts where and how to
+remove it, for you or a coding agent such as Claude Code.
 
 ## Processing during games
 
@@ -82,19 +69,13 @@ tray can process a game during the first game after a restart too.
 
 `~/.config/steam-shader-tray/pause-during` lists the Steam app IDs of the games
 during which shader processing pauses, one per line, such as a game where every
-frame counts. The installer creates it empty. A game's app ID is the number in
+frame counts. Installing creates it empty. A game's app ID is the number in
 the address of its Steam store page.
 
 While a listed game runs, the tray stops the shader processes, and it continues
 them when the game exits or the tray quits. It starts no pass of its own while
 a listed game runs. The tray reads the list every 5 seconds, so a change
 applies without a restart.
-
-## Uninstall
-
-```bash
-~/steam-shader-tray/src/uninstall.sh
-```
 
 ## How it works
 
