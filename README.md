@@ -88,6 +88,9 @@ program Steam starts each game with. It also reads the new lines of Steam's
   unfinished.
 - A pass that completes marks the game done.
 - A pass Steam stops ends without a completion, so the game stays unfinished.
+- A game that exits with no pass started since its new shader data is marked
+  done. Steam starts no pass at all for some new data, and Play runs what is
+  left before the game starts, so such a game had nothing left.
 - "Starting processing job for app" and "Destroyed compile job" bracket the
   time in which Steam works on a game's shader files.
 

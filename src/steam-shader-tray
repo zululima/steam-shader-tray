@@ -52,6 +52,7 @@ STARTED = re.compile(r"Starting replay of FOZ databases for AppID (\d+)")
 COMPLETED = re.compile(r"\[ App ID (\d+) \] fossilize_replay completed")
 JOB_STARTED = re.compile(r"Starting processing job for app (\d+)!")
 JOB_ENDED = re.compile(r"Destroyed compile job (\d+)\.")
+EXITED = re.compile(r"^AppID (\d+) exited\.")
 # Steam's own channels to a pass, which a pass the tray starts goes without.
 STEAM_FDS = {"--shmem-fd", "--control-fd"}
 # Steam runs its passes in its runtime container, whose library and driver
@@ -158,7 +159,10 @@ class Tray:
     def apply(self, when, message):
         # A pass Steam stops, as when a game starts or Play is pressed, ends
         # in a kill and not a completion, so an app stays unfinished from new
-        # shader data or a started pass until a pass completes.
+        # shader data or a started pass until a pass completes. Steam starts
+        # no pass at all for some new data, and Play runs what is left before
+        # the game starts, so a game that exits with no pass since its new
+        # data had nothing left.
         m = JOB_STARTED.search(message)
         if m:
             self.jobs.add(m.group(1))
@@ -182,6 +186,13 @@ class Tray:
         if m:
             app = self.apps.setdefault(m.group(1), {})
             app["state"] = "unfinished"
+            app["pass"] = when
+            return
+        m = EXITED.search(message)
+        if m:
+            app = self.apps.get(m.group(1), {})
+            if app.get("state") == "unfinished" and "pass" not in app:
+                self.apps[m.group(1)] = {"state": "done", "at": when}
             return
         m = COMPLETED.search(message)
         if m:
